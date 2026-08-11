@@ -214,6 +214,39 @@ Use `-F` to set the `CADisplayLink` frame rate:
 
 Use `-A` to periodically send a harmless dummy key event to keep the device awake while clients are connected.
 
+### Hardware H.264 (VideoToolbox)
+
+TrollVNC can submit the capture-owned `CVPixelBuffer` directly to a low-latency VideoToolbox H.264 session. The
+encoder is configured with `RequireHardwareAcceleratedVideoEncoder`; startup fails if iOS cannot provide a hardware
+encoder, so it never silently falls back to software encoding.
+
+Enable the encoder and optionally write the Annex-B access units to a validation stream:
+
+```sh
+trollvncserver -p 5901 -F 30 --h264 --h264-bitrate 2500 --h264-gop 60 \
+  --h264-output /var/mobile/Library/Caches/trollvnc.h264
+```
+
+- `--h264`: enables the required-hardware H.264 path.
+- `--h264-bitrate kbps`: sets the target bitrate; the default is `2500` kbps.
+- `--h264-gop frames`: sets the IDR interval; the default is `60` frames.
+- `--h264-output path`: writes a raw Annex-B stream for decoder/integration validation and also enables H.264.
+- Each IDR access unit includes SPS/PPS, and a new VNC client connection requests a fresh IDR.
+- Clients that advertise Open H.264 encoding `50` receive the VideoToolbox access-unit stream through RFB.
+- Clients without encoding `50` continue to use the existing Tight/ZRLE framebuffer path.
+- The noVNC snapshot bundled in this repository predates its H.264 decoder. Use a current noVNC build (1.7+ with
+  WebCodecs H.264 support) or another viewer that advertises encoding `50` to exercise the H.264 path.
+
+The repository carries ABI-matched overrides for the affected LibVNCServer objects. They are based on the exact
+`0.9.15 + 722c7f8` source used by TrollVNC's static library, with the server-side Open H.264 change from upstream PR
+`#736` applied. This is important: adding the new fields to the headers while keeping the old allocation objects would
+under-allocate `rfbScreenInfo`/`rfbClientRec` and corrupt memory.
+
+`--h264-output` is optional and is useful for verifying the elementary stream with tools such as `ffprobe` before
+debugging viewer compatibility. The zero-copy H.264 path currently requires `-s 1.0`, uses the capture's exact native
+portrait dimensions, and automatically disables dynamic orientation sync. This keeps the SPS coded size identical to
+the RFB rectangle size expected by noVNC/WebCodecs. Keep the device in portrait for the current implementation.
+
 ## Wheel/Scroll Tuning
 
 The scroll wheel is emulated with short drags. Fast wheel motion becomes one longer flick; slow motion becomes short drags. You can tune its feel at runtime:

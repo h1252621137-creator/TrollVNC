@@ -46,6 +46,7 @@
 #import "ClipboardManager.h"
 #import "Control.h"
 #import "FBSOrientationObserver.h"
+#import "H264Encoder.h"
 #import "IOKitSPI.h"
 #import "Logging.h"
 #import "PSAssistiveTouchSettingsDetail.h"
@@ -73,6 +74,13 @@ static BOOL gViewOnly = NO;
 static double gKeepAliveSec = 0.0; // 15..86400
 static BOOL gClipboardEnabled = YES;
 static BOOL gIsDaemonMode = NO; // set when launched with -daemon
+
+// Optional zero-copy VideoToolbox H.264 path. The legacy VNC encoder remains
+// active so clients that do not support a video transport continue to work.
+static BOOL gH264Enabled = NO;
+static int gH264BitrateKbps = 2500;
+static int gH264KeyFrameInterval = 60;
+static NSString *gH264OutputPath = nil; // optional Annex-B elementary stream for validation/transport adapters
 
 static double gScale = 1.0; // 0 < scale <= 1.0, 1.0 = no scaling
 // Preferred frame rate range (0 = unspecified)
@@ -312,6 +320,14 @@ static void printUsageAndExit(const char *prog) {
     fprintf(stderr, "  -d sec     Defer window (0..0.5, default: %.3f)\n", gDeferWindowSec);
     fprintf(stderr, "  -Q n       Max in-flight encodes (0=never drop, default: %d)\n\n", gMaxInflightUpdates);
 
+    fprintf(stderr, "Hardware H.264 (VideoToolbox):\n");
+    fprintf(stderr, "  --h264                 Enable required-hardware low-latency H.264 encoding\n");
+    fprintf(stderr, "  --no-h264              Disable H.264 (overrides an earlier --h264)\n");
+    fprintf(stderr, "  --h264-bitrate kbps    Target bitrate (64..100000, default: %d)\n", gH264BitrateKbps);
+    fprintf(stderr, "  --h264-gop frames      IDR interval in frames (1..600, default: %d)\n",
+            gH264KeyFrameInterval);
+    fprintf(stderr, "  --h264-output path     Optional Annex-B .h264 output path for validation\n\n");
+
     fprintf(stderr, "Dirty detection:\n");
     fprintf(stderr, "  -t size    Tile size (8..128, default: %d)\n", gTileSize);
     fprintf(stderr, "  -P pct     Fullscreen fallback threshold (0..100; 0=disable dirty detection, default: %d)\n",
@@ -533,6 +549,30 @@ static void parseDaemonOptions(void) {
         if (v > 1.0)
             v = 1.0;
         gScale = v;
+    }
+
+    NSNumber *h264EnabledN = [prefs objectForKey:@"H264Enabled"];
+    if ([h264EnabledN isKindOfClass:[NSNumber class]])
+        gH264Enabled = h264EnabledN.boolValue;
+
+    NSNumber *h264BitrateN = [prefs objectForKey:@"H264BitrateKbps"];
+    if ([h264BitrateN isKindOfClass:[NSNumber class]]) {
+        int value = h264BitrateN.intValue;
+        gH264BitrateKbps = MIN(100000, MAX(64, value));
+    }
+
+    NSNumber *h264GopN = [prefs objectForKey:@"H264KeyFrameInterval"];
+    if ([h264GopN isKindOfClass:[NSNumber class]]) {
+        int value = h264GopN.intValue;
+        gH264KeyFrameInterval = MIN(600, MAX(1, value));
+    }
+
+    NSString *h264OutputPath = [prefs objectForKey:@"H264OutputPath"];
+    if ([h264OutputPath isKindOfClass:[NSString class]] && h264OutputPath.length > 0) {
+        if ([h264OutputPath hasPrefix:@"/"])
+            gH264OutputPath = h264OutputPath;
+        else
+            TVLog(@"-daemon: H264OutputPath must be absolute (ignored): %@", h264OutputPath);
     }
 
     NSNumber *deferN = [prefs objectForKey:@"DeferWindowSec"];
@@ -906,6 +946,8 @@ static void parseDaemonOptions(void) {
     [cfg appendFormat:@"viewOnly=%@ clip=%@ keepAlive=%.0fs ", gViewOnly ? @"YES" : @"NO",
                       gClipboardEnabled ? @"YES" : @"NO", gKeepAliveSec];
     [cfg appendFormat:@"scale=%.2f fps=%d:%d:%d defer=%.3f ", gScale, gFpsMin, gFpsPref, gFpsMax, gDeferWindowSec];
+    [cfg appendFormat:@"h264=%@ h264Kbps=%d h264Gop=%d h264Out=%@ ", gH264Enabled ? @"on" : @"off",
+                      gH264BitrateKbps, gH264KeyFrameInterval, gH264OutputPath ?: @"none"];
     [cfg appendFormat:@"inflight=%d tile=%d full%%=%d rects=%d ", gMaxInflightUpdates, gTileSize,
                       gFullscreenThresholdPercent, gMaxRectsLimit];
     [cfg appendFormat:@"async=%@ cursor=%@ orient=%@ orientFix=%d keylog=%@ ", gAsyncSwapEnabled ? @"YES" : @"NO",
@@ -1101,6 +1143,59 @@ static void parseCLI(int argc, const char *argv[]) {
 
             __reverseEnabled = YES;
             continue; // skip adding this arg
+        }
+
+        if (strcmp(arg, "--h264") == 0) {
+            gH264Enabled = YES;
+            TVLog(@"CLI: required-hardware H.264 enabled");
+            continue;
+        }
+        if (strcmp(arg, "--no-h264") == 0) {
+            gH264Enabled = NO;
+            TVLog(@"CLI: H.264 disabled");
+            continue;
+        }
+        if (strcmp(arg, "--h264-bitrate") == 0) {
+            if (i + 1 >= argc) {
+                TVPrintError("--h264-bitrate requires kbps");
+                exit(EXIT_FAILURE);
+            }
+            const char *value = argv[++i];
+            long kbps = strtol(value, NULL, 10);
+            if (kbps < 64 || kbps > 100000) {
+                TVPrintError("Invalid H.264 bitrate: %s (expected 64..100000 kbps)", value);
+                exit(EXIT_FAILURE);
+            }
+            gH264BitrateKbps = (int)kbps;
+            continue;
+        }
+        if (strcmp(arg, "--h264-gop") == 0) {
+            if (i + 1 >= argc) {
+                TVPrintError("--h264-gop requires a frame count");
+                exit(EXIT_FAILURE);
+            }
+            const char *value = argv[++i];
+            long frames = strtol(value, NULL, 10);
+            if (frames < 1 || frames > 600) {
+                TVPrintError("Invalid H.264 GOP: %s (expected 1..600 frames)", value);
+                exit(EXIT_FAILURE);
+            }
+            gH264KeyFrameInterval = (int)frames;
+            continue;
+        }
+        if (strcmp(arg, "--h264-output") == 0) {
+            if (i + 1 >= argc) {
+                TVPrintError("--h264-output requires an absolute path");
+                exit(EXIT_FAILURE);
+            }
+            NSString *path = [NSString stringWithUTF8String:argv[++i]];
+            if (!path || ![path hasPrefix:@"/"]) {
+                TVPrintError("--h264-output path must be absolute");
+                exit(EXIT_FAILURE);
+            }
+            gH264OutputPath = path;
+            gH264Enabled = YES;
+            continue;
         }
 
         __filtered.push_back(arg);
@@ -1550,6 +1645,14 @@ static void parseCLI(int argc, const char *argv[]) {
 
 static rfbScreenInfoPtr gScreen = NULL;
 static void (^gFrameHandler)(CMSampleBufferRef) = nil;
+static H264Encoder *gH264Encoder = nil;
+static NSFileHandle *gH264OutputHandle = nil;
+static NSMutableArray<TVH264AccessUnit *> *gH264AccessUnitQueue = nil;
+static CFAbsoluteTime gH264LastStatsLogAt = 0;
+static const NSUInteger cH264AccessUnitQueueLimit = 240;
+static const uint64_t cH264MaxClientBacklogFrames = 30;
+
+static rfbBool tvGetH264FrameHook(rfbClientPtr cl, char **frame, size_t *frameSize);
 
 static int gWidth = 0;
 static int gHeight = 0;
@@ -2262,6 +2365,12 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
         TVLogVerbose(@"sampleBuffer has no image buffer (skip)");
         return;
     }
+
+    // Feed the capture-owned CVPixelBuffer directly to VideoToolbox before
+    // touching the CPU framebuffer. VT retains the image for asynchronous
+    // encoding, so this remains a zero-copy handoff from ScreenCapturer.
+    if (gH264Encoder && ![gH264Encoder encodeSampleBuffer:sampleBuffer])
+        TVLogVerbose(@"H.264 encoder rejected/dropped input frame");
 
     // Busy-drop: if encoders are busy and limit reached, skip this frame (disabled when -Q 0)
     if (gMaxInflightUpdates > 0 && gInflight.load(std::memory_order_relaxed) >= gMaxInflightUpdates) {
@@ -3106,10 +3215,78 @@ typedef struct {
     double wheelAccumPx;               // accumulated scroll in pixels (+down, -up) for this client
     BOOL wheelFlushScheduled;          // whether a flush is pending for this client
     BOOL isRepeaterClient;             // whether this client is a repeater
+    BOOL h264StreamStarted;            // client has received an SPS/PPS + IDR access unit
+    uint64_t h264NextSequence;          // next access-unit sequence expected by this client
     char clientId8[CLIENT_ID_LEN + 1]; // cached 8-char client id (NUL-terminated)
 } TVClientState;
 
 NS_INLINE TVClientState *tvGetClientState(rfbClientPtr cl) { return cl ? (TVClientState *)cl->clientData : NULL; }
+
+static rfbBool tvGetH264FrameHook(rfbClientPtr cl, char **frame, size_t *frameSize) {
+    if (!cl || !frame || !frameSize || !gH264AccessUnitQueue)
+        return FALSE;
+    *frame = NULL;
+    *frameSize = 0;
+
+    TVClientState *state = tvGetClientState(cl);
+    if (!state)
+        return FALSE;
+
+    TVH264AccessUnit *selected = nil;
+    @synchronized(gH264AccessUnitQueue) {
+        if (!state->h264StreamStarted) {
+            // Start at the newest self-contained IDR so a newly negotiated
+            // viewer never receives a stale backlog of predicted frames.
+            for (TVH264AccessUnit *candidate in [gH264AccessUnitQueue reverseObjectEnumerator]) {
+                if (candidate.isKeyFrame) {
+                    selected = candidate;
+                    break;
+                }
+            }
+        } else {
+            TVH264AccessUnit *newest = gH264AccessUnitQueue.lastObject;
+            BOOL tooFarBehind = newest && newest.sequenceNumber >
+                                              state->h264NextSequence + cH264MaxClientBacklogFrames;
+            if (tooFarBehind) {
+                for (TVH264AccessUnit *candidate in [gH264AccessUnitQueue reverseObjectEnumerator]) {
+                    if (candidate.isKeyFrame && candidate.sequenceNumber >= state->h264NextSequence) {
+                        selected = candidate;
+                        break;
+                    }
+                }
+            } else {
+                for (TVH264AccessUnit *candidate in gH264AccessUnitQueue) {
+                    if (candidate.sequenceNumber < state->h264NextSequence)
+                        continue;
+                    if (candidate.sequenceNumber == state->h264NextSequence || candidate.isKeyFrame) {
+                        selected = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!selected) {
+        state->h264StreamStarted = NO;
+        [gH264Encoder requestKeyFrame];
+        return FALSE;
+    }
+
+    NSData *data = selected.data;
+    if (data.length == 0)
+        return FALSE;
+    char *copy = (char *)malloc(data.length);
+    if (!copy)
+        return FALSE;
+    memcpy(copy, data.bytes, data.length);
+
+    state->h264StreamStarted = YES;
+    state->h264NextSequence = selected.sequenceNumber + 1;
+    *frame = copy;
+    *frameSize = data.length;
+    return TRUE;
+}
 
 static dispatch_queue_t gWheelQueue = nil; // serial queue for wheel gestures
 
@@ -4111,6 +4288,8 @@ static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
         st->lastButtonMask = 0;
         st->wheelAccumPx = 0;
         st->wheelFlushScheduled = NO;
+        st->h264StreamStarted = NO;
+        st->h264NextSequence = 0;
         st->clientId8[0] = '\0';
         cl->clientData = st;
     }
@@ -4153,6 +4332,10 @@ static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
 
     // Notify client connected
     tvPublishClientConnectedNotif(host);
+
+    // A future/side-channel H.264 consumer must be able to initialize from a
+    // self-contained SPS/PPS + IDR access unit whenever a client joins.
+    [gH264Encoder requestKeyFrame];
 
     if (!gIsCaptureStarted && gClientCount > 0 && gFrameHandler) {
         // Start capture when entering non-zero client population.
@@ -4411,7 +4594,77 @@ static void prepareClipboardManager(void) {
     }
 }
 
+static void prepareH264Encoder(void) {
+    if (!gH264Enabled)
+        return;
+
+    if (gH264OutputPath) {
+        BOOL created = [[NSFileManager defaultManager] createFileAtPath:gH264OutputPath contents:nil attributes:nil];
+        if (!created) {
+            TVPrintError("Failed to create H.264 output file: %s", gH264OutputPath.fileSystemRepresentation);
+            exit(EXIT_FAILURE);
+        }
+        gH264OutputHandle = [NSFileHandle fileHandleForWritingAtPath:gH264OutputPath];
+        if (!gH264OutputHandle) {
+            TVPrintError("Failed to open H.264 output file: %s", gH264OutputPath.fileSystemRepresentation);
+            exit(EXIT_FAILURE);
+        }
+    }
+
+    int expectedFps = gFpsPref > 0 ? gFpsPref : (gFpsMax > 0 ? gFpsMax : 30);
+    int32_t bitRate = (int32_t)((int64_t)gH264BitrateKbps * 1000);
+    gH264AccessUnitQueue = [NSMutableArray arrayWithCapacity:cH264AccessUnitQueueLimit];
+    gH264Encoder = [[H264Encoder alloc]
+        initWithWidth:gSrcWidth
+               height:gSrcHeight
+    expectedFrameRate:expectedFps
+       averageBitRate:bitRate
+     keyFrameInterval:gH264KeyFrameInterval
+        outputHandler:^(TVH264AccessUnit *accessUnit) {
+            @synchronized(gH264AccessUnitQueue) {
+                [gH264AccessUnitQueue addObject:accessUnit];
+                while (gH264AccessUnitQueue.count > cH264AccessUnitQueueLimit)
+                    [gH264AccessUnitQueue removeObjectAtIndex:0];
+            }
+
+            if (gH264OutputHandle) {
+                @synchronized(gH264OutputHandle) {
+                    @try {
+                        [gH264OutputHandle writeData:accessUnit.data];
+                    } @catch (NSException *exception) {
+                        TVLog(@"H.264 output write failed: %@", exception.reason);
+                        [gH264OutputHandle closeFile];
+                        gH264OutputHandle = nil;
+                    }
+                }
+            }
+
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (gH264LastStatsLogAt == 0 || now - gH264LastStatsLogAt >= 5.0) {
+                gH264LastStatsLogAt = now;
+                TVLog(@"H.264 HW: frames=%llu dropped=%llu lastAU=%lu bytes key=%@",
+                      (unsigned long long)gH264Encoder.encodedFrameCount,
+                      (unsigned long long)gH264Encoder.droppedFrameCount, (unsigned long)accessUnit.data.length,
+                      accessUnit.isKeyFrame ? @"YES" : @"NO");
+            }
+
+            if (gScreen)
+                rfbNotifyH264FrameAvailable(gScreen);
+        }];
+
+    NSError *error = nil;
+    if (![gH264Encoder startWithError:&error] || !gH264Encoder.isHardwareAccelerated) {
+        const char *reason = error.localizedDescription.UTF8String ?: "unknown VideoToolbox error";
+        TVPrintError("Required iOS hardware H.264 encoder failed: %s", reason);
+        exit(EXIT_FAILURE);
+    }
+    TVLog(@"Hardware H.264 ready: %dx%d @ %d fps, %d kbps, GOP=%d, output=%@", gSrcWidth, gSrcHeight,
+          expectedFps, gH264BitrateKbps, gH264KeyFrameInterval, gH264OutputPath ?: @"callback only");
+}
+
 static void prepareScreenCapturer(void) {
+    prepareH264Encoder();
+
     // Apply preferred frame rate (if provided)
     if (gFpsMin > 0 || gFpsPref > 0 || gFpsMax > 0) {
         TVLog(@"Applying preferred FPS to ScreenCapturer: min=%d pref=%d max=%d", gFpsMin, gFpsPref, gFpsMax);
@@ -4437,10 +4690,26 @@ static void setupGeometry(void) {
         exit(EXIT_FAILURE);
     }
 
-    // Apply output scaling if requested, then align (width multiple of 4)
-    int tmpW = (gScale > 0.0 && gScale < 1.0) ? MAX(1, (int)floor((double)gSrcWidth * gScale)) : gSrcWidth;
-    int tmpH = (gScale > 0.0 && gScale < 1.0) ? MAX(1, (int)floor((double)gSrcHeight * gScale)) : gSrcHeight;
-    alignDimensions(tmpW, tmpH, &gWidth, &gHeight);
+    if (gH264Enabled) {
+        if (fabs(gScale - 1.0) > 0.000001) {
+            TVPrintError("Open H.264 currently requires -s 1.0 so RFB and H.264 coded dimensions match");
+            exit(EXIT_FAILURE);
+        }
+        if (gOrientationSyncEnabled) {
+            gOrientationSyncEnabled = NO;
+            TVLog(@"H.264: dynamic orientation sync disabled; encoding native portrait capture dimensions");
+        }
+        // Open H.264 viewers configure their decoder from the rectangle size.
+        // Preserve the exact coded dimensions instead of the legacy 4-pixel
+        // width alignment, which could otherwise make SPS and RFB disagree.
+        gWidth = gSrcWidth;
+        gHeight = gSrcHeight;
+    } else {
+        // Apply output scaling if requested, then align (width multiple of 4)
+        int tmpW = (gScale > 0.0 && gScale < 1.0) ? MAX(1, (int)floor((double)gSrcWidth * gScale)) : gSrcWidth;
+        int tmpH = (gScale > 0.0 && gScale < 1.0) ? MAX(1, (int)floor((double)gSrcHeight * gScale)) : gSrcHeight;
+        alignDimensions(tmpW, tmpH, &gWidth, &gHeight);
+    }
     gFBSize = (size_t)gWidth * (size_t)gHeight * (size_t)gBytesPerPixel;
 
     // Allocate double buffers (tightly packed BGRA/ARGB32)
@@ -4596,6 +4865,7 @@ static void setupRfbScreen(int argc, const char *argv[]) {
     gScreen->displayHook = displayHook;
     gScreen->displayFinishedHook = displayFinishedHook;
     gScreen->setDesktopSizeHook = setDesktopSizeHook;
+    gScreen->getH264FrameHook = gH264Enabled ? tvGetH264FrameHook : NULL;
 }
 
 static void setupRfbEventHandlers(void) {
@@ -4964,6 +5234,26 @@ static void dropPrivileges(void) {
 }
 
 static void cleanupAndExit(int code) {
+    if (gIsCaptureStarted) {
+        [[ScreenCapturer sharedCapturer] endCapture];
+        gIsCaptureStarted = NO;
+    }
+
+    [gH264Encoder invalidate];
+    gH264Encoder = nil;
+    @synchronized(gH264AccessUnitQueue) {
+        [gH264AccessUnitQueue removeAllObjects];
+        gH264AccessUnitQueue = nil;
+    }
+    if (gH264OutputHandle) {
+        @try {
+            [gH264OutputHandle synchronizeFile];
+            [gH264OutputHandle closeFile];
+        } @catch (__unused NSException *exception) {
+        }
+        gH264OutputHandle = nil;
+    }
+
     // Stop auto discovery
     stopBonjour();
 

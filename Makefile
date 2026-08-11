@@ -25,9 +25,19 @@ trollvncserver_USE_MODULES := 0
 trollvncserver_FILES += src/trollvncserver.mm
 trollvncserver_FILES += src/BulletinManager.mm
 trollvncserver_FILES += src/ClipboardManager.mm
+trollvncserver_FILES += src/H264Encoder.mm
 trollvncserver_FILES += src/ScreenCapturer.mm
 trollvncserver_FILES += src/STHIDEventGenerator.mm
 trollvncserver_FILES += src/OhMyJetsam.mm
+
+# ABI-matched LibVNCServer 0.9.15/722c7f8 overrides carrying the server-side
+# Open H.264 patch. These objects are linked before libvncserver.a and replace
+# only archive members whose structs or H.264 update path changed.
+trollvncserver_FILES += vendor/libvncserver-h264/main.c
+trollvncserver_FILES += vendor/libvncserver-h264/rfbserver.c
+trollvncserver_FILES += vendor/libvncserver-h264/stats.c
+trollvncserver_FILES += vendor/libvncserver-h264/scale.c
+trollvncserver_FILES += vendor/libvncserver-h264/httpd.c
 
 trollvncserver_CFLAGS += -fobjc-arc
 trollvncserver_CFLAGS += -Wno-unknown-warning-option
@@ -49,6 +59,7 @@ trollvncserver_CFLAGS += -DTHEBOOTSTRAP=1
 endif
 
 trollvncserver_CFLAGS += -Iinclude-spi
+trollvncserver_CFLAGS += -Ivendor/libvncserver-h264
 ifeq ($(THEOS_DEVICE_SIMULATOR),1)
 trollvncserver_CFLAGS += -Iinclude-simulator
 trollvncserver_LDFLAGS += -Llib-simulator
@@ -82,6 +93,7 @@ trollvncserver_FRAMEWORKS += IOSurface
 trollvncserver_FRAMEWORKS += QuartzCore
 trollvncserver_FRAMEWORKS += UIKit
 trollvncserver_FRAMEWORKS += UserNotifications
+trollvncserver_FRAMEWORKS += VideoToolbox
 
 trollvncserver_PRIVATE_FRAMEWORKS += FrontBoardServices
 
